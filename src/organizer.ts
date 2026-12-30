@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { classifyFile, isTemporaryDownload } from './classify';
 import { TEMP_DOWNLOAD_SUFFIXES } from './config';
-import { ensureDir, moveFile, resolveUniqueDestinationName } from './fsUtils';
+import { ensureDir, moveFile } from './fsUtils';
 import { Logger } from './logger';
 import { waitUntilStable } from './stability';
 
@@ -122,13 +122,8 @@ export class Organizer {
       const destDir = path.join(this.rootDir, classification.folder);
       await ensureDir(destDir);
 
-      const uniqueName = await resolveUniqueDestinationName(destDir, fileName);
-      const destPath = path.join(destDir, uniqueName);
-
-      await moveFile(fullPath, destPath);
-
-      const relativeDest = path.join(classification.folder, uniqueName);
-      await this.logger.moved(fileName, relativeDest);
+      const destPath = await moveFile(fullPath, path.join(destDir, fileName));
+      await this.logger.moved(fileName, path.relative(this.rootDir, destPath));
     } catch (err) {
       await this.logger.error(`cannot move ${fileName}: ${this.describeError(err)}`);
     } finally {

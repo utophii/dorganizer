@@ -38,41 +38,34 @@ export async function ensureDir(dirPath: string): Promise<void> {
   await fs.mkdir(dirPath, { recursive: true });
 }
 
-async function pathExists(targetPath: string): Promise<boolean> {
-  try {
-    await fs.access(targetPath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export async function resolveUniqueDestinationName(
-  destDir: string,
-  fileName: string,
-): Promise<string> {
-  let candidate = fileName;
+export async function moveFile(source: string, destination: string): Promise<string> {
+  const destDir = path.dirname(destination);
+  const { base, suffix } = splitForUniqueSuffix(path.basename(destination));
+  let candidate = destination;
   let counter = 0;
+  let useCopy = false;
 
-  while (await pathExists(path.join(destDir, candidate))) {
-    counter += 1;
-    const { base, suffix } = splitForUniqueSuffix(fileName);
-    candidate = `${base} (${counter})${suffix}`;
-  }
-
-  return candidate;
-}
-
-export async function moveFile(source: string, destination: string): Promise<void> {
-  try {
-    await fs.rename(source, destination);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'EXDEV') {
-      await fs.copyFile(source, destination);
-      await fs.unlink(source);
-    } else {
-      throw err;
+  while (true) {
+    try {
+      if (useCopy) {
+        await fs.copyFile(source, candidate, fsConstants.COPYFILE_EXCL);
+      } else {
+        await fs.link(source, candidate);
+      }
+      break;
+    } catch (err) {
+      const code = err instanceof Error && 'code' in err ? err.code : undefined;
+      if (code === 'EXDEV' && !useCopy) {
+        useCopy = true;
+      } else if (code === 'EEXIST') {
+        counter += 1;
+        candidate = path.join(destDir, `${base} (${counter})${suffix}`);
+      } else {
+        throw err;
+      }
     }
   }
+
+  await fs.unlink(source);
+  return candidate;
 }
