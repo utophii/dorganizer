@@ -1,6 +1,5 @@
 import chokidar, { FSWatcher } from 'chokidar';
 import * as path from 'node:path';
-import { stripTemporarySuffix } from './classify';
 import { Logger } from './logger';
 import { Organizer } from './organizer';
 
@@ -11,26 +10,18 @@ export function createWatcher(
 ): FSWatcher {
   const watcher = chokidar.watch(rootDir, {
     depth: 0,
-    ignoreInitial: true,
+    ignoreInitial: false,
+    alwaysStat: true,
     persistent: true,
     awaitWriteFinish: false,
+    // Handle unlinks immediately, including renames from temporary files.
+    atomic: false,
   });
 
-  watcher.on('add', (filePath) => {
-    const fileName = path.basename(filePath);
-    void organizer.handleNewFile(fileName).catch(async (err) => {
-      const message = err instanceof Error ? err.message : String(err);
-      await logger.error(`unexpected error handling ${fileName}: ${message}`);
-    });
-  });
-
-  watcher.on('unlink', (filePath) => {
-    const finalName = stripTemporarySuffix(path.basename(filePath));
-    if (finalName === null) return;
-    void organizer.handleNewFile(finalName).catch(async (err) => {
-      const message = err instanceof Error ? err.message : String(err);
-      await logger.error(`unexpected error handling ${finalName}: ${message}`);
-    });
+  watcher.on('all', (event, filePath, stats) => {
+    if (event === 'add' || event === 'change' || event === 'unlink') {
+      organizer.handleFile(event, path.basename(filePath), stats);
+    }
   });
 
   watcher.on('error', (err) => {

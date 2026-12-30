@@ -1,19 +1,21 @@
-import { promises as fs } from 'node:fs';
+import { promises as fs, type Stats } from 'node:fs';
 import * as path from 'node:path';
-import { classifyFile, isTemporaryDownload } from './classify';
+import { classifyFile, isTemporaryDownload, stripTemporarySuffix } from './classify';
 import { TEMP_DOWNLOAD_SUFFIXES } from './config';
 import { ensureDir, moveFile } from './fsUtils';
 import { Logger } from './logger';
-import { waitUntilStable } from './stability';
 
 export interface OrganizerOptions {
   stabilityMs: number;
-  pollIntervalMs: number;
+}
+
+interface PendingFile {
+  stats?: Stats;
+  timer?: ReturnType<typeof setTimeout>;
 }
 
 export class Organizer {
-  private readonly processing = new Set<string>();
-  private readonly recheckRequested = new Set<string>();
+  private readonly pending = new Map<string, PendingFile>();
 
   constructor(
     private readonly rootDir: string,
@@ -21,30 +23,55 @@ export class Organizer {
     private readonly options: OrganizerOptions,
   ) {}
 
-  async processExistingFiles(): Promise<void> {
-    let entries;
-    try {
-      entries = await fs.readdir(this.rootDir, { withFileTypes: true });
-    } catch (err) {
-      await this.logger.error(
-        `cannot read folder contents: ${this.describeError(err)}`,
-      );
+  handleFile(event: 'add' | 'change' | 'unlink', fileName: string, stats?: Stats): void {
+    this.cancel(fileName);
+    if (event === 'unlink') {
+      const finalName = stripTemporarySuffix(fileName);
+      if (finalName) this.handleFile('change', finalName);
       return;
     }
 
-    for (const entry of entries) {
-      if (entry.isFile()) {
-        void this.handleCandidate(entry.name);
+    if (fileName.startsWith('.') || isTemporaryDownload(fileName)) {
+      if (event === 'add') {
+        const reason = fileName.startsWith('.') ? 'hidden file' : 'temporary download';
+        void this.logger.skipped(fileName, reason);
       }
+      return;
+    }
+
+    if (stats && !stats.isFile()) {
+      if (event === 'add') void this.logger.skipped(fileName, 'not a regular file');
+      return;
+    }
+
+    this.schedule(fileName, stats);
+  }
+
+  close(): void {
+    for (const file of this.pending.values()) {
+      clearTimeout(file.timer);
+    }
+    this.pending.clear();
+  }
+
+  private cancel(fileName: string): void {
+    const file = this.pending.get(fileName);
+    if (file) {
+      clearTimeout(file.timer);
+      this.pending.delete(fileName);
     }
   }
 
-  async handleNewFile(fileName: string): Promise<void> {
-    await this.handleCandidate(fileName);
-  }
+  private schedule(fileName: string, stats?: Stats): void {
+    const file: PendingFile = { stats };
+    this.pending.set(fileName, file);
 
-  private describeError(err: unknown): string {
-    return err instanceof Error ? err.message : String(err);
+    const check = () => void this.checkFile(fileName, file);
+    if (stats) {
+      file.timer = setTimeout(check, this.options.stabilityMs);
+    } else {
+      check();
+    }
   }
 
   private async hasPendingDownload(fileName: string): Promise<boolean> {
@@ -58,79 +85,41 @@ export class Organizer {
     return false;
   }
 
-  private async handleCandidate(fileName: string): Promise<void> {
+  private async checkFile(fileName: string, file: PendingFile): Promise<void> {
     const fullPath = path.join(this.rootDir, fileName);
+    // A newer event can supersede this check while filesystem operations are in flight.
+    const isCurrent = () => this.pending.get(fileName) === file;
 
-    if (this.processing.has(fullPath)) {
-      this.recheckRequested.add(fullPath);
-      return;
-    }
-
-    if (fileName.startsWith('.')) {
-      await this.logger.skipped(fileName, 'hidden file');
-      return;
-    }
-
-    if (isTemporaryDownload(fileName)) {
-      await this.logger.skipped(fileName, 'temporary download');
-      return;
-    }
-
-    this.processing.add(fullPath);
     try {
-      let stat;
-      try {
-        stat = await fs.lstat(fullPath);
-      } catch {
+      const current = await fs.lstat(fullPath);
+      if (!isCurrent() || !current.isFile()) return;
+
+      const previous = file.stats;
+      if (!previous || previous.size !== current.size || previous.mtimeMs !== current.mtimeMs) {
+        this.schedule(fileName, current);
         return;
       }
 
-      if (stat.isDirectory()) {
-        return;
-      }
-
-      if (!stat.isFile()) {
-        await this.logger.skipped(fileName, 'not a regular file');
-        return;
-      }
-
-      const stable = await waitUntilStable(
-        fullPath,
-        this.options.stabilityMs,
-        this.options.pollIntervalMs,
-      );
-      if (!stable) {
-        return;
-      }
-
-      let finalStat;
-      try {
-        finalStat = await fs.lstat(fullPath);
-      } catch {
-        return;
-      }
-      if (!finalStat.isFile()) {
-        return;
-      }
-
-      if (await this.hasPendingDownload(fileName)) {
+      const downloading = await this.hasPendingDownload(fileName);
+      if (!isCurrent()) return;
+      if (downloading) {
         await this.logger.skipped(fileName, 'download in progress');
         return;
       }
 
-      const classification = classifyFile(fileName);
-      const destDir = path.join(this.rootDir, classification.folder);
+      const { folder } = classifyFile(fileName);
+      const destDir = path.join(this.rootDir, folder);
       await ensureDir(destDir);
+      if (!isCurrent()) return;
 
       const destPath = await moveFile(fullPath, path.join(destDir, fileName));
       await this.logger.moved(fileName, path.relative(this.rootDir, destPath));
     } catch (err) {
-      await this.logger.error(`cannot move ${fileName}: ${this.describeError(err)}`);
+      if (err instanceof Error && 'code' in err && err.code === 'ENOENT') return;
+      const message = err instanceof Error ? err.message : String(err);
+      await this.logger.error(`cannot move ${fileName}: ${message}`);
     } finally {
-      this.processing.delete(fullPath);
-      if (this.recheckRequested.delete(fullPath)) {
-        void this.handleCandidate(fileName);
-      }
+      if (isCurrent()) this.pending.delete(fileName);
     }
   }
 }

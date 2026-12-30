@@ -2,12 +2,7 @@
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { parseArgs, printHelp } from './cli';
-import {
-  APP_VERSION,
-  DEFAULT_POLL_INTERVAL_MS,
-  DEFAULT_STABILITY_MS,
-  LOG_FILE_NAME,
-} from './config';
+import { APP_VERSION, DEFAULT_STABILITY_MS, LOG_FILE_NAME } from './config';
 import { AccessError, ensureAccessibleDirectory, expandHome } from './fsUtils';
 import { LockError, acquireLock } from './lock';
 import { Logger } from './logger';
@@ -67,12 +62,9 @@ async function main(): Promise<void> {
 
   const organizer = new Organizer(targetDir, logger, {
     stabilityMs: DEFAULT_STABILITY_MS,
-    pollIntervalMs: DEFAULT_POLL_INTERVAL_MS,
   });
 
   await logger.info(`Watching folder: ${targetDir}`);
-
-  await organizer.processExistingFiles();
 
   const watcher = createWatcher(targetDir, organizer, logger);
 
@@ -80,8 +72,9 @@ async function main(): Promise<void> {
   const shutdown = async (): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
-    await logger.info('Stopping...');
+    organizer.close();
     await watcher.close();
+    await logger.info('Stopping...');
     if (releaseLock) await releaseLock();
     process.exit(0);
   };
